@@ -1,0 +1,217 @@
+{
+  "name": "Zero-Cost Leads: Businesses Without Website (Email/WhatsApp)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lead-no-website",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "Webhook_Trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        260,
+        300
+      ],
+      "webhookId": "lead-no-website"
+    },
+    {
+      "parameters": {
+        "jsCode": "const command = ($json.body?.command || $json.query?.command || '').trim();\nif (!command) {\n  throw new Error('Send command in body.command, example: \"hotels in aspen us\"');\n}\n\nconst m = command.match(/^(.+?)\\s+in\\s+(.+)$/i);\nif (!m) {\n  throw new Error('Use format: \"<business type> in <location>\", e.g. \"hotels in aspen us\"');\n}\n\nconst businessType = m[1].trim().toLowerCase();\nconst locationText = m[2].trim();\n\nreturn [{\n  command,\n  businessType,\n  locationText\n}];"
+      },
+      "id": "Code_Parse_Command",
+      "name": "Parse Command",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        500,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://nominatim.openstreetmap.org/search",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "q",
+              "value": "={{ $json.locationText }}"
+            },
+            {
+              "name": "format",
+              "value": "jsonv2"
+            },
+            {
+              "name": "limit",
+              "value": "1"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": false
+            }
+          }
+        }
+      },
+      "id": "HTTP_Nominatim",
+      "name": "Geocode Location (Nominatim)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        760,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const list = $json;\nif (!Array.isArray(list) || list.length === 0) {\n  throw new Error('Location not found in Nominatim');\n}\n\nconst place = list[0];\nconst [south, north, west, east] = place.boundingbox.map(Number);\nconst businessType = $('Parse Command').first().json.businessType;\n\nconst presets = {\n  hotels: [\n    ['tourism','hotel'],\n    ['tourism','guest_house'],\n    ['tourism','motel'],\n    ['tourism','hostel']\n  ],\n  restaurants: [\n    ['amenity','restaurant'],\n    ['amenity','cafe'],\n    ['amenity','fast_food']\n  ],\n  dentists: [\n    ['amenity','dentist']\n  ],\n  gyms: [\n    ['leisure','fitness_centre']\n  ]\n};\n\nconst fallback = [['name', businessType]];\nconst filters = presets[businessType] || fallback;\n\nconst parts = [];\nfor (const [k,v] of filters) {\n  const safeV = String(v).replace(/\"/g, '\\\\\"');\n  parts.push(`node[\"${k}\"=\"${safeV}\"](${south},${west},${north},${east});`);\n  parts.push(`way[\"${k}\"=\"${safeV}\"](${south},${west},${north},${east});`);\n  parts.push(`relation[\"${k}\"=\"${safeV}\"](${south},${west},${north},${east});`);\n}\n\nconst query = `[out:json][timeout:60];(\\n${parts.join('\\n')}\\n);out center tags;`;\n\nreturn [{\n  businessType,\n  locationText: $('Parse Command').first().json.locationText,\n  bbox: { south, north, west, east },\n  overpassQuery: query\n}];"
+      },
+      "id": "Code_Build_Overpass",
+      "name": "Build Overpass Query",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1040,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://overpass-api.de/api/interpreter",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "data",
+              "value": "={{ $json.overpassQuery }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "HTTP_Overpass",
+      "name": "Search Businesses (Overpass)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1290,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const elements = $json.elements || [];\nconst meta = $('Build Overpass Query').first().json;\n\nconst clean = (v='') => String(v).trim();\nconst normalizeWhatsApp = (raw='') => {\n  const digits = raw.replace(/[^\\d+]/g, '');\n  if (!digits) return '';\n  return digits.startsWith('+') ? digits : `+${digits}`;\n};\n\nconst leads = [];\nfor (const el of elements) {\n  const tags = el.tags || {};\n\n  const name = clean(tags.name);\n  const website = clean(tags.website || tags['contact:website'] || tags.url);\n  const email = clean(tags.email || tags['contact:email']);\n  const phoneRaw = clean(tags['contact:phone'] || tags.phone || tags['phone']);\n  const whatsappRaw = clean(tags['contact:whatsapp'] || tags.whatsapp || tags['whatsapp:number']);\n  const whatsapp = normalizeWhatsApp(whatsappRaw || phoneRaw);\n\n  const hasWebsite = Boolean(website);\n  const hasContact = Boolean(email || whatsapp);\n\n  if (!hasWebsite && hasContact) {\n    leads.push({\n      name: name || '(no name)',\n      category: tags.amenity || tags.tourism || tags.shop || tags.office || meta.businessType,\n      email: email || '',\n      whatsapp: whatsapp || '',\n      phone: phoneRaw || '',\n      address: clean([tags['addr:housenumber'], tags['addr:street'], tags['addr:city'], tags['addr:state'], tags['addr:postcode'], tags['addr:country']].filter(Boolean).join(', ')),\n      osm_id: `${el.type}/${el.id}`,\n      lat: el.lat || el.center?.lat || null,\n      lon: el.lon || el.center?.lon || null\n    });\n  }\n}\n\nconst dedupe = new Map();\nfor (const l of leads) {\n  const key = `${l.name}|${l.email}|${l.whatsapp}|${l.phone}`.toLowerCase();\n  if (!dedupe.has(key)) dedupe.set(key, l);\n}\n\nconst result = [...dedupe.values()];\n\nreturn [{\n  query: `${meta.businessType} in ${meta.locationText}`,\n  location: meta.locationText,\n  total_found_raw: elements.length,\n  total_without_website_with_contact: result.length,\n  leads: result\n}];"
+      },
+      "id": "Code_Filter_Leads",
+      "name": "Filter: No Website + Contact",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{$json}}",
+        "options": {}
+      },
+      "id": "Respond_Webhook",
+      "name": "Return Lead List",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1780,
+        300
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Parse Command",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Command": {
+      "main": [
+        [
+          {
+            "node": "Geocode Location (Nominatim)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Geocode Location (Nominatim)": {
+      "main": [
+        [
+          {
+            "node": "Build Overpass Query",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Overpass Query": {
+      "main": [
+        [
+          {
+            "node": "Search Businesses (Overpass)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search Businesses (Overpass)": {
+      "main": [
+        [
+          {
+            "node": "Filter: No Website + Contact",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter: No Website + Contact": {
+      "main": [
+        [
+          {
+            "node": "Return Lead List",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "1",
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "id": "no-website-leads-workflow",
+  "tags": []
+}
